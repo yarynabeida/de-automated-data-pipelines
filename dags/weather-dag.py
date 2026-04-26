@@ -1,11 +1,13 @@
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from airflow import DAG
-from airflow.models import Variable
 from airflow.providers.common.sql.operators.sql import SQLExecuteQueryOperator
-from airflow.providers.standard.operators.python import PythonOperator
-from airflow.providers.http.operators.http import HttpOperator
 from airflow.providers.http.sensors.http import HttpSensor
+from airflow.providers.http.operators.http import HttpOperator
+from airflow.providers.standard.operators.python import BranchPythonOperator, PythonOperator
+from airflow.utils.task_group import TaskGroup
+from airflow.models import Variable
+from airflow.providers.postgres.hooks.postgres import PostgresHook
 
 
 LOCATION_DATA = {
@@ -15,34 +17,55 @@ LOCATION_DATA = {
     "Odesa": (46.4825, 30.7233),
     "Zhmerynka": (49.0391, 28.1086),
 }
-CITY_LIST = list(LOCATION_DATA.keys())
+
+RETRAIN_POLICY = {
+    "retries": 3,
+    "retry_delay": timedelta(minutes=5),
+}
+
+WIND_SPEED_THRESH = float(Variable.get("WIND_SPEED_THRESHOLD_MPS", default_var=5.0))
 
 
-def build_request_payload(logical_date, **context):
-    """Generates the parameter list for dynamic task mapping."""
-    key = Variable.get("WEATHER_API_KEY")
-    dt = int(logical_date.timestamp())
-
-    return [
-        {"appid": key, "lat": coords[0], "lon": coords[1], "dt": dt}
-        for coords in LOCATION_DATA.values()
-    ]
-
-
-def transform_weather_data(ti, **context):
-    """Parses raw JSON from XCom and formats it for database insertion."""
-    raw_payload = ti.xcom_pull(task_ids="extract_data", map_indexes=ti.map_index)
-    location = CITY_LIST[ti.map_index]
+def transform_weather_data(city_key, ti, **context):
+    """Refines raw API data into a structured format."""
+    raw_payload = ti.xcom_pull(task_ids=f"group_{city_key}.extract")
     observations = raw_payload.get("data", [{}])[0]
 
-    return (
-        observations.get("dt"),
-        observations.get("temp"),
-        observations.get("humidity"),
-        observations.get("clouds"),
-        observations.get("wind_speed"),
-        location
+    return {
+        "timestamp": datetime.fromtimestamp(observations.get("dt")).isoformat(),
+        "temp": observations.get("temp"),
+        "humidity": observations.get("humidity"),
+        "clouds": observations.get("clouds"),
+        "wind_speed": observations.get("wind_speed"),
+        "city": city_key,
+    }
+
+
+def branch_workflow(city_key, ti, **_):
+    """Branches based on whether wind speeds exceed safety limits."""
+    refined_data = ti.xcom_pull(task_ids=f"group_{city_key}.transform")
+    if refined_data["wind_speed"] > WIND_SPEED_THRESH:
+        return f"group_{city_key}.wind_alert"
+    return f"group_{city_key}.db_upload"
+
+
+def load_weather_data(city_key, ti, **_):
+    """Database insertion via PostgresHook."""
+    final_record = ti.xcom_pull(task_ids=f"group_{city_key}.transform")
+    db_hook = PostgresHook(postgres_conn_id="airflow_db")
+    db_hook.run(
+        """
+        INSERT INTO weather_measures (timestamp, temp, humidity, clouds, wind_speed, city)
+        VALUES (%(timestamp)s, %(temp)s, %(humidity)s, %(clouds)s, %(wind_speed)s, %(city)s)
+        """,
+        parameters=final_record
     )
+
+
+def send_alert(city_key, ti, **_):
+    """Notifications for high-velocity wind events."""
+    metrics = ti.xcom_pull(task_ids=f"group_{city_key}.transform")
+    print(f"ALERT NOTIFICATION: {city_key} wind speed is {metrics['wind_speed']} m/s.")
 
 
 with DAG(
@@ -50,18 +73,20 @@ with DAG(
         start_date=datetime(2026, 4, 17),
         schedule="@daily",
         catchup=False,
-        tags=["weather", "meteorology"],
+        tags=["weather", "weather_analytics"],
+        default_args=RETRAIN_POLICY,
+        render_template_as_native_obj=True,
 ) as dag:
-    init_db = SQLExecuteQueryOperator(
-        task_id="initialize_sqlite",
-        conn_id="weather_conn",
+    create_table = SQLExecuteQueryOperator(
+        task_id="create_table",
+        conn_id="airflow_db",
         sql="""
-            CREATE TABLE IF NOT EXISTS measures (
-                timestamp DATETIME,
-                temp REAL,
-                humidity REAL,
-                clouds REAL,
-                wind_speed REAL,
+            CREATE TABLE IF NOT EXISTS weather_measures (
+                timestamp  TIMESTAMP,
+                temp FLOAT,
+                humidity FLOAT,
+                clouds FLOAT,
+                wind_speed FLOAT,
                 city TEXT
             );
         """,
@@ -72,39 +97,64 @@ with DAG(
         http_conn_id="weather_conn_http",
         endpoint="data/3.0/onecall/timemachine",
         request_params={
-            "appid": Variable.get("WEATHER_API_KEY"),
+            "appid": "{{ var.value.WEATHER_API_KEY }}",
             "lat": LOCATION_DATA["Lviv"][0],
             "lon": LOCATION_DATA["Lviv"][1],
             "dt": "{{ data_interval_start.int_timestamp }}",
         },
     )
 
-    fetch_params = PythonOperator(
-        task_id="fetch_params",
-        python_callable=build_request_payload,
-    )
+    city_groups = []
+    for city, (lat, lon) in LOCATION_DATA.items():
+        with TaskGroup(group_id=f"group_{city}") as city_tg:
+            extract_task = HttpOperator(
+                task_id="extract",
+                http_conn_id="weather_conn_http",
+                endpoint="data/3.0/onecall/timemachine",
+                method="GET",
+                data={
+                    "appid": "{{ var.value.WEATHER_API_KEY }}",
+                    "lat": lat,
+                    "lon": lon,
+                    "dt": "{{ data_interval_start.int_timestamp }}",
+                },
+                response_filter=lambda response: response.json(),
+            )
 
-    extract_data = HttpOperator.partial(
-        task_id="extract_data",
-        http_conn_id="weather_conn_http",
-        endpoint="data/3.0/onecall/timemachine",
-        method="GET",
-        response_filter=lambda response: response.json(),
-        log_response=True,
-    ).expand(data=fetch_params.output)
+            transform_task = PythonOperator(
+                task_id="transform",
+                python_callable=transform_weather_data,
+                op_kwargs={"city_key": city},
+            )
 
-    process_data = PythonOperator.partial(
-        task_id="process_data",
-        python_callable=transform_weather_data,
-    ).expand(op_kwargs=fetch_params.output)
+            branch_task = BranchPythonOperator(
+                task_id="check_conditions",
+                python_callable=branch_workflow,
+                op_kwargs={"city_key": city},
+            )
 
-    inject_data = SQLExecuteQueryOperator.partial(
-        task_id="inject_data",
-        conn_id="weather_conn",
-        sql="""
-            INSERT INTO measures (timestamp, temp, humidity, clouds, wind_speed, city)
-            VALUES (?, ?, ?, ?, ?, ?)
-        """,
-    ).expand(parameters=process_data.output)
+            normal_load = PythonOperator(
+                task_id="db_upload",
+                python_callable=load_weather_data,
+                op_kwargs={"city_key": city},
+            )
 
-    init_db >> check_api >> fetch_params >> extract_data >> process_data >> inject_data
+            wind_alert = PythonOperator(
+                task_id="wind_alert",
+                python_callable=send_alert,
+                op_kwargs={"city_key": city},
+            )
+
+            alert_load = PythonOperator(
+                task_id="alert_upload",
+                python_callable=load_weather_data,
+                op_kwargs={"city_key": city},
+            )
+
+            extract_task >> transform_task >> branch_task
+            branch_task >> [normal_load, wind_alert]
+            wind_alert >> alert_load
+
+        city_groups.append(city_tg)
+
+    create_table >> check_api >> city_groups
